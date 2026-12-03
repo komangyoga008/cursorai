@@ -1,0 +1,116 @@
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Folder name under projects/"
+        default: "rafi"
+      fps:
+        description: "Frames per second"
+        default: "60"
+      chunk_frames:
+        description: "Frames per parallel job (smaller = more jobs, faster)"
+        default: "300"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      chunks: ${{ steps.plan.outputs.chunks }}
+      total: ${{ steps.plan.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip proyek
+        run: |
+          unzip -q rafi-github.zip
+          cp -a blocky-studio/. .
+      - name: Pasang ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: npm ci
+      - run: pip install -r requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-small
+      - name: Align narration, build story, mix audio
+        run: scripts/prepare_project.sh "${{ inputs.project }}" "${{ inputs.fps }}"
+      - name: Plan the chunks
+        id: plan
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          f = json.load(open("projects/${{ inputs.project }}/final.json"))
+          fps = int(f.get("fps", 30)); n30 = sum(s["frames"] for s in f["shots"]["shots"])
+          total = round(n30 * fps / 30); step = int("${{ inputs.chunk_frames }}")
+          chunks = [{"i": i, "a": a, "b": min(a + step, total) - 1} for i, a in enumerate(range(0, total, step))]
+          print("total=%d" % total); print("chunks=" + json.dumps(chunks))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: project-files
+          path: |
+            projects/${{ inputs.project }}/final.json
+            projects/${{ inputs.project }}/words.json
+            projects/${{ inputs.project }}/sounds.json
+            public/audio/${{ inputs.project }}.wav
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJson(needs.prepare.outputs.chunks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip proyek
+        run: |
+          unzip -q rafi-github.zip
+          cp -a blocky-studio/. .
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Chrome libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnss3 libatk-bridge2.0-0 libgbm1 libxkbcommon0 libxdamage1 libxrandr2 libcups2 libasound2t64 || true
+      - uses: actions/download-artifact@v4
+        with: { name: project-files, path: . }
+      - name: Render frames ${{ matrix.chunk.a }}-${{ matrix.chunk.b }}
+        run: |
+          mkdir -p out
+          npx remotion render src/index.ts Final out/part_$(printf %03d ${{ matrix.chunk.i }}).mp4 \
+            --props=projects/${{ inputs.project }}/final.json \
+            --frames=${{ matrix.chunk.a }}-${{ matrix.chunk.b }} \
+            --muted --gl=swangle --crf=16 --concurrency=2 --timeout=300000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.chunk.i }}
+          path: out/part_*.mp4
+
+  merge:
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pasang ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with: { name: project-files, path: . }
+      - uses: actions/download-artifact@v4
+        with: { pattern: part-*, path: parts, merge-multiple: true }
+      - name: Join the parts and add the audio
+        run: |
+          ls parts | sort | sed "s#^#file 'parts/#; s#\$#'#" > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy video.mp4
+          ffmpeg -y -v error -i video.mp4 -i public/audio/${{ inputs.project }}.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest ${{ inputs.project }}_${{ inputs.fps }}fps.mp4
+          ffprobe -v error -show_entries stream=codec_type,r_frame_rate,nb_frames -of compact ${{ inputs.project }}_${{ inputs.fps }}fps.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: ${{ inputs.project }}_${{ inputs.fps }}fps.mp4
